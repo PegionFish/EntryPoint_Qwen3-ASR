@@ -1,7 +1,7 @@
 {
-  "upstream": "https",
+  "upstream": "https://github.com/QwenLM/Qwen3-ASR",
   "module_id": "qwen3-asr",
-  "module_name": "//github.com/QwenLM/Qwen3-ASR:Qwen3-ASR 语音识别",
+  "module_name": "Qwen3-ASR 语音识别",
   "module_version": "1.0.0",
   "adapted_from": "https://github.com/PegionFish/EntryPoint",
   "entrypoint_commit": "d74d40f1",
