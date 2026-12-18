@@ -4,8 +4,8 @@
   "module_name": "Qwen3-ASR 语音识别",
   "module_version": "1.0.0",
   "adapted_from": "https://github.com/PegionFish/EntryPoint",
-  "entrypoint_commit": "d74d40f1",
-  "synced_at": "2026-08-26",
+  "entrypoint_commit": "ed280bcc",
+  "synced_at": "2026-12-18",
   "models": [
     "qwen3-asr-0.6b",
     "qwen3-asr-1.7b"

@@ -32,6 +32,7 @@ cuda = { CUDA_VISIBLE_DEVICES = "{device_index}" }
 # ModelScope 同名仓库为官方模型卡给出的双源下载路径，声明为镜像。
 [[models]]
 id = "qwen3-asr-0.6b"
+capabilities = ["transcribe"]
 name = "Qwen3-ASR 0.6B (默认)"
 source = "huggingface"
 repo_id = "Qwen/Qwen3-ASR-0.6B"
@@ -47,6 +48,7 @@ repo_id = "Qwen/Qwen3-ASR-0.6B"
 
 [[models]]
 id = "qwen3-asr-1.7b"
+capabilities = ["transcribe"]
 name = "Qwen3-ASR 1.7B (高精度)"
 source = "huggingface"
 repo_id = "Qwen/Qwen3-ASR-1.7B"
@@ -61,6 +63,7 @@ repo_id = "Qwen/Qwen3-ASR-1.7B"
 
 [[models]]
 id = "qwen3-forced-aligner-0.6b"
+capabilities = ["align"]
 name = "Qwen3-ForcedAligner 0.6B (词级时间戳)"
 source = "huggingface"
 repo_id = "Qwen/Qwen3-ForcedAligner-0.6B"
@@ -80,6 +83,8 @@ ready_timeout_secs = 120
 
 [[interface.capabilities]]
 name = "transcribe"
+extension = "audio.transcribe"
+model_override = true
 description = "语音转文字；timestamps=true 且本地存在 Aligner 权重时输出词级时间戳与句级 segments"
 input_type = "audio"
 output_type = "json"

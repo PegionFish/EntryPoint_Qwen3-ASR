@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
 import logging
 import os
@@ -102,10 +103,13 @@ _asr: Any = None                 # Qwen3ASRModel 实例（可能挂载 forced_al
 _asr_model_dir: Optional[str] = None
 _asr_load_error: Optional[str] = None
 _aligner_attached = False
+_asr_device: Optional[str] = None   # 实际加载设备（torch 张量所在设备）
+_asr_dtype: Optional[str] = None    # 实际精度（bfloat16/float16/float32）
+_degraded_warned = False
 
 
-class ModelSelectionError(Exception):
-    """params.model 不是已声明的变体。"""
+class ModelSelectionError(ValueError):
+    """params.model 不是已声明的变体（→422 INVALID_PARAMS）。"""
 
 
 class WeightsMissingError(Exception):
@@ -236,11 +240,82 @@ def _device_and_dtype():
     return "cpu", torch.float32
 
 
+def _probe_device(model: Any) -> Optional[str]:
+    """从已加载模型读张量**实际**所在设备；读不到返回 None。"""
+    try:
+        for holder in (model, getattr(model, "model", None), getattr(model, "asr_model", None)):
+            if holder is None:
+                continue
+            params = getattr(holder, "parameters", None)
+            if params is None:
+                continue
+            return str(next(params()).device)
+    except Exception:  # noqa: BLE001 - 探测失败不影响推理，回退加载时记录值
+        return None
+    return None
+
+
+def _probe_dtype(model: Any) -> Optional[str]:
+    """从已加载模型读张量**实际** dtype；读不到返回 None。"""
+    try:
+        for holder in (model, getattr(model, "model", None), getattr(model, "asr_model", None)):
+            if holder is None:
+                continue
+            params = getattr(holder, "parameters", None)
+            if params is None:
+                continue
+            return str(next(params()).dtype).replace("torch.", "")
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
+def _requested_device() -> str:
+    """请求设备：EP_DEVICE 形如 "cuda:0"/"cpu"；裸后端名回退 EP_BACKEND。"""
+    dev = str(DEVICE or "").strip().lower()
+    if dev.startswith(("cuda", "rocm", "hip", "cpu")):
+        return dev
+    if BACKEND in ("cuda", "rocm", "hip"):
+        try:
+            idx = int(os.environ.get("EP_DEVICE_INDEX", "") or 0)
+        except ValueError:
+            idx = 0
+        return f"cuda:{idx}"
+    return "cpu"
+
+
+def _is_gpu(device: Optional[str]) -> bool:
+    return bool(device) and str(device).split(":")[0] in ("cuda", "rocm", "hip", "gpu")
+
+
+def _backend_report() -> dict:
+    """torch 系「有效后端」自描述（ADAPTER_API.md §2.2.2）：报告实际设备，非请求值。"""
+    global _degraded_warned
+    requested = _requested_device()
+    actual = _asr_device if _asr is not None else None
+    compute = _asr_dtype if _asr is not None else None
+    degraded = bool(actual) and _is_gpu(requested) and not _is_gpu(actual)
+    reason = ""
+    if degraded:
+        reason = f"请求 {requested} 但实际运行在 {actual}（dtype={compute or '未知'}）"
+        if not _degraded_warned:
+            _degraded_warned = True
+            logger.warning("后端静默降级：%s", reason)
+    return {
+        "device": actual,
+        "requested_device": requested,
+        "compute_type": compute,
+        "degraded": degraded,
+        "degraded_reason": reason,
+    }
+
+
 def _load_asr_sync(model_path: Path):
     """构造 Qwen3ASRModel；Aligner 权重可用时一并挂载（官方 demo 形态）。
 
     返回 (model, aligner_dir_or_None)。异常向上抛出。
     """
+    global _asr_device, _asr_dtype
     import torch  # noqa: F401  （确保 CUDA 上下文随 qwen_asr 导入就绪）
     from qwen_asr import Qwen3ASRModel
 
@@ -262,7 +337,10 @@ def _load_asr_sync(model_path: Path):
         model_path, BACKEND, device_map, dtype, aligner_dir or "缺失（词级时间戳将降级）",
     )
     model = Qwen3ASRModel.from_pretrained(str(model_path), **kwargs)
-    logger.info("Qwen3-ASR 加载完成 (device=%s)", device_map)
+    # 记录**实际**设备/精度（优先读张量，回退加载时请求值）—— /info 据此报告
+    _asr_device = _probe_device(model) or device_map
+    _asr_dtype = _probe_dtype(model) or str(dtype).replace("torch.", "")
+    logger.info("Qwen3-ASR 加载完成 (device=%s, dtype=%s)", _asr_device, _asr_dtype)
     return model, aligner_dir
 
 
@@ -276,31 +354,34 @@ async def _get_asr(model_param: Any = None):
     override = str(model_param).strip() if model_param else ""
     if override and override not in VARIANT_DIR_MAP:
         raise ModelSelectionError(
-            f"未知模型变体: {override}",
-            f"可用变体: {sorted(set(VARIANT_DIR_MAP.values()))}",
+            f"未知模型变体: {override}；可用变体: {', '.join(sorted(set(VARIANT_DIR_MAP.values())))}"
         )
 
     target_dir_name = VARIANT_DIR_MAP.get(override, "") if override else ""
     loop = asyncio.get_running_loop()
 
     async with _load_lock:
-        already_loaded = (
-            _asr is not None
-            and _asr_model_dir is not None
-            and (
-                not target_dir_name
-                or Path(_asr_model_dir).name == target_dir_name
-            )
-        )
-        if already_loaded:
-            return _asr, _aligner_attached
-
         # 解析目标权重目录：显式变体覆盖优先（缺失即报错，不静默换变体），
-        # 其次激活模型目录；仅在无覆盖时才按声明顺序在 EP_MODELS_ROOT 兜底探测
+        # 其次激活模型目录；显式覆盖仅在请求目标就是激活变体（EP_MODEL_ID /
+        # EP_MODEL_DIR 目录名）时才允许回退 EP_MODEL_DIR；仅在无覆盖时才按
+        # 声明顺序在 EP_MODELS_ROOT 兜底探测。
         model_path: Optional[Path] = None
         expected_hint = ""
         if override:
             model_path = _resolve_variant_dir(override)
+            if model_path is None:
+                active_target = VARIANT_DIR_MAP.get(MODEL_ID.strip(), MODEL_ID.strip())
+                is_active_variant = (
+                    target_dir_name == active_target
+                    or (MODEL_DIR.is_dir() and MODEL_DIR.name == target_dir_name)
+                )
+                if is_active_variant and _has_config(MODEL_DIR):
+                    model_path = MODEL_DIR
+                elif is_active_variant and MODEL_DIR.is_dir():
+                    for child in sorted(MODEL_DIR.iterdir()):
+                        if child.is_dir() and (child / "config.json").exists():
+                            model_path = child
+                            break
             if model_path is None:
                 expected_hint = str((MODELS_ROOT or Path("<models_root>")) / target_dir_name)
                 raise WeightsMissingError(
@@ -331,8 +412,28 @@ async def _get_asr(model_param: Any = None):
                 "或经 variant API 切换已就绪的激活变体；adapter 不做静默联网下载。",
             )
 
+        # 缓存命中判定改用「解析后的实际权重目录」：同名目录但不同路径（例如
+        # EP_MODEL_DIR 与 EP_MODELS_ROOT/<target_dir>）也视为切换，绝不沿用旧权重。
+        desired_dir = str(model_path.resolve())
+        if _asr is not None and _asr_model_dir == desired_dir:
+            return _asr, _aligner_attached
+
+        # 变体切换：先释放旧实例再加载新权重，避免新旧权重同时驻留显存。
+        if _asr is not None:
+            _asr = None
+            _asr_model_dir = None
+            _aligner_attached = False
+            gc.collect()
+            try:
+                import torch
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:  # noqa: BLE001 - 清理失败不影响重载
+                pass
+
         def _construct():
             global _asr, _asr_model_dir, _asr_load_error, _aligner_attached
+            global _asr_device, _asr_dtype
             try:
                 model, aligner_dir = _load_asr_sync(model_path)
                 _asr = model
@@ -345,6 +446,8 @@ async def _get_asr(model_param: Any = None):
                 _asr = None
                 _asr_model_dir = None
                 _aligner_attached = False
+                _asr_device = None
+                _asr_dtype = None
                 _asr_load_error = f"{type(exc).__name__}: {exc}"
                 raise
 
@@ -550,9 +653,9 @@ async def info():
             "loaded": _asr is not None,
             "aligner_attached": _aligner_attached,
         },
-        "device": DEVICE,
         "backend": BACKEND,
         "workspace": str(WORKSPACE),
+        **_backend_report(),
         "capabilities": [
             {
                 "name": "transcribe",
@@ -563,7 +666,12 @@ async def info():
                     "context": {"type": "string", "default": ""},
                     "timestamps": {"type": "boolean", "default": True},
                     "srt_output": {"type": "boolean", "default": False, "description": "同时输出 .srt 字幕文件产物（需 timestamps）"},
-                    "model": {"type": "string", "default": ""},
+                    "model": {
+                        "type": "select",
+                        "options": sorted(set(VARIANT_DIR_MAP.values())),
+                        "default": "",
+                        "description": "请求级模型变体覆盖（留空=使用激活变体）",
+                    },
                 },
                 "supported_languages": list(SUPPORTED_LANGUAGES),
                 "language_hint": f"auto 或规范语言名/ISO 代码之一（共 30 种：{LANGS_HINT}）",
@@ -575,6 +683,12 @@ async def info():
                 "params": {
                     "text": {"type": "string", "default": ""},
                     "language": {"type": "string", "default": ""},
+                    "model": {
+                        "type": "select",
+                        "options": sorted(set(VARIANT_DIR_MAP.values())),
+                        "default": "",
+                        "description": "请求级 ASR 模型变体覆盖（留空=使用激活变体）",
+                    },
                 },
             },
         ],
